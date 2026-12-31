@@ -2,7 +2,9 @@
 
 Only commands that pass is_allowed() are ever sent: adapter set-up, Mode 01 and Mode 22 reads of PIDs
 in the scanner catalogue, the Mode 03 stored-code read, a header switch to one of four known module
-addresses (four more, with Mode 21 reads of catalogued ids, only with extra_modules=True), and the Mode 04 code clear only when the app builds the link with allow_clear=True. Nothing here
+addresses (four more, with Mode 21 reads of catalogued ids, only with extra_modules=True), the pending and
+permanent code reads (07, 0A), readiness (0101), freeze-frame reads of catalogued PIDs (Mode 02),
+and the Mode 04 code clear only when the app builds the link with allow_clear=True. Nothing here
 writes anything else to the controller: no Mode 08 tests, no Mode 09 writes, no ECU programming, no
 free-form Mode 22 sweeps. Any other command raises UnsafeCommand before anything is sent.
 
@@ -16,8 +18,11 @@ import re
 import socket
 import threading
 import time
+from collections import namedtuple
 
+from tunertoolpro.link import replies
 from tunertoolpro.scanner import pids as catalog
+from tunertoolpro.scanner import readiness
 from tunertoolpro.scanner import sensor_window
 
 SPP_UUID = '00001101-0000-1000-8000-00805F9B34FB'
@@ -40,6 +45,11 @@ READ_DTC = '03'
 ALLOWED.add(READ_DTC)
 CLEAR_DTC = '04'          # only sent when the link was built with allow_clear=True; is_allowed() checks it at send time
 CLEAR_REPLY = '44'        # the car's answer to a clear: 44 is 40 (a Mode 04 request) plus 04
+PENDING_DTC, PERMANENT_DTC = '07', '0A'
+READINESS = '0101'
+FREEZE_CODE = '020200'    # the code that stored the freeze frame
+ALLOWED |= {PENDING_DTC, PERMANENT_DTC, READINESS, FREEZE_CODE}
+FreezeFrame = namedtuple('FreezeFrame', 'code values')   # values: {Mode 01 pid: (value, unit)}
 HEADER_COMMANDS = {f'ATSH{h}' for h in catalog.KNOWN_HEADERS}
 ALLOWED |= HEADER_COMMANDS
 # Four more module addresses (ABS, meter, A/C and one more), only for a link built with extra_modules=True.
@@ -170,6 +180,14 @@ def _module_read(command):
     return found is not None and found.mode == '21' and found.header in EXTRA_HEADERS
 
 
+def _freeze_read(command):
+    """True for a Mode 02 request (frame 0) of a catalogued Mode 01 PID."""
+    if len(command) != 6 or command[:2] != '02' or command[4:] != '00':
+        return False
+    pid = '01' + command[2:4]
+    return pid in PIDS or pid in catalog.CATALOG
+
+
 def is_allowed(command, allow_clear=False, extra_modules=False):
     """True for a read-only command: set-up, a header switch, Mode 03, adapter timing, or a catalogued Mode 01/22 PID.
 
@@ -180,6 +198,7 @@ def is_allowed(command, allow_clear=False, extra_modules=False):
         return extra_modules and (command in EXTRA_HEADER_COMMANDS or _module_read(command))
     return (command in ALLOWED or command in catalog.CATALOG or bool(TIMING_COMMAND.fullmatch(command))
             or command in {f'ATSP{code}' for code in PROTOCOLS}
+            or _freeze_read(command)
             or (command == CLEAR_DTC and allow_clear))
 
 ERROR_WORDS = ('NO DATA', 'ERROR', 'UNABLE', 'STOPPED', 'BUS INIT', '?', 'CAN ERROR')
@@ -484,21 +503,85 @@ class Elm327:
         with self._lock:
             return self._read_dtcs()
 
-    def _read_dtcs(self):
-        """Stored trouble codes (Mode 03), e.g. ['P0301']. An empty list means none are stored."""
-        self.set_header('Auto')
-        text = self.command(READ_DTC).upper()
-        if any(word in text for word in ('UNABLE', 'ERROR', 'STOPPED', '?')):
-            raise OBDError(f'Reading codes failed: the adapter replied "{text.splitlines()[-1].strip()}"')
-        if 'NO DATA' in text:
-            return []
-        # Each module answers on its own line, so decode each line by itself and drop codes seen twice.
+    def _read_dtcs(self, mode=READ_DTC):
+        """Trouble codes, e.g. ['P0301']. An empty list means the car has none."""
+        reply_mode = f'{int(mode, 16) + 0x40:02X}'
         codes = []
-        for line in text.replace('SEARCHING', '').splitlines():
-            hex_text = re.sub(r'[^0-9A-F]', '', line)
-            data = hex_text[2:] if hex_text.startswith('43') else hex_text
+        for message in self._ask(mode, 'Reading codes'):
+            if not message.startswith(reply_mode):
+                raise OBDError(f'Reading codes failed: unexpected reply "{message}"')
+            data = message[2:]
+            if self._has_count_byte(data):   # CAN says how many codes follow; anything after them is padding
+                data = data[2:2 + 4 * int(data[:2] or '0', 16)]
             codes.extend(code for code in catalog.decode_dtcs(data) if code not in codes)
         return codes
+
+    def _has_count_byte(self, data):
+        """True for a CAN reply, which puts the number of codes before them. Older protocols send whole
+        two-byte pairs, so an odd byte means CAN. A CAN reply padded to a full frame is the same length as
+        an older one (6 bytes), and only then is the adapter asked which protocol is in use."""
+        if len(data) % 4 == 2:
+            return True
+        return len(data) == 12 and 'CAN' in self.command('ATDP').upper()
+
+    def _ask(self, command, what):
+        """Send a broadcast request and return its reply messages; [] when the car says NO DATA."""
+        self.set_header('Auto')
+        text = self.command(command).upper()
+        if any(word in text for word in ('UNABLE', 'ERROR', 'STOPPED', '?')):
+            raise OBDError(f'{what} failed: the adapter replied "{text.splitlines()[-1].strip()}"')
+        if 'NO DATA' in text:
+            return []
+        return replies.messages(text)
+
+    def read_pending_dtcs(self):
+        """Codes seen on this or the last drive that have not yet turned the light on (Mode 07)."""
+        with self._lock:
+            return self._read_dtcs(PENDING_DTC)
+
+    def read_permanent_dtcs(self):
+        """Codes a clear cannot remove; the car drops them itself once the fault stays fixed (Mode 0A)."""
+        with self._lock:
+            return self._read_dtcs(PERMANENT_DTC)
+
+    def read_readiness(self):
+        """The check-engine lamp and readiness monitors, as a readiness.Readiness."""
+        with self._lock:
+            for message in self._ask(READINESS, 'Reading readiness'):
+                if message.startswith('4101') and len(message) >= 12:
+                    return readiness.decode(bytes.fromhex(message[4:12]))
+        raise OBDError('Reading readiness failed: the car did not answer')
+
+    def read_freeze_frame(self, pids):
+        """What the engine computer saw when it stored a code (Mode 02): a FreezeFrame, or None if there is
+        no stored frame. pids are Mode 01 ids; any the frame does not hold are left out."""
+        with self._lock:
+            head = [m for m in self._ask(FREEZE_CODE, 'Reading the freeze frame') if m.startswith('4202')]
+            code = catalog.decode_dtcs(head[0][6:10]) if head else []
+            if not code:
+                return None
+            values = {}
+            for pid in pids:
+                command = f'02{pid[2:]}00'
+                if not pid.startswith('01') or not is_allowed(command):
+                    continue
+                found = [m for m in self._ask(command, 'Reading the freeze frame') if m.startswith('42' + pid[2:])]
+                value = self._decode_mode01(pid, found[0][6:]) if found else None
+                if value is not None:
+                    values[pid] = value
+            return FreezeFrame(code[0], values)
+
+    @staticmethod
+    def _decode_mode01(pid, data):
+        """(value, unit) from the data bytes of a Mode 01 PID, or None when they are too short."""
+        if pid in PIDS:
+            _, unit, width, decode = PIDS[pid]
+            if len(data) < 2 * width:
+                return None
+            return decode(int(data[0:2], 16), int(data[2:4], 16) if width == 2 else 0), unit
+        info = catalog.CATALOG[pid]
+        value = info.parse(data)
+        return None if value is None else (value, info.unit)
 
     def clear_dtcs(self):
         """Clear the stored trouble codes (Mode 04). Also resets the readiness monitors, so the UI asks first."""

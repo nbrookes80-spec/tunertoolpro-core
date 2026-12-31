@@ -7,6 +7,11 @@ scanner: the OBD-II link (`tunertoolpro.link`), the PID catalogue, car profiles,
 replay, data logging and the live stream (`tunertoolpro.scanner`, `live`, `grading`, `prefs`, `recorder`).
 The link is read-only: the Mode 04 code clear is refused unless an app builds it with `allow_clear=True`.
 
+The link also reads pending and permanent codes (`Elm327.read_pending_dtcs`, `read_permanent_dtcs`), the
+check-engine lamp and readiness monitors (`read_readiness`) and the freeze frame (`read_freeze_frame`).
+`scanner.trip.TripComputer` keeps distance and fuel use, and `scanner.performance.RunTimer` times 0-100 km/h
+and the quarter mile. None of these has been tried on a real car yet, and the apps need screens for them.
+
 It has no GUI and no required dependencies. `pyserial` (serial adapters) and `pandas` (log import)
 are imported lazily and only when those features are used.
 
