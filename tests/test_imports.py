@@ -1,6 +1,7 @@
 """Every shared module imports on its own, in a fresh interpreter, whatever the import order. A cycle that only works
 when another module happened to be imported first breaks the first app that imports in a different order."""
 
+import os
 import pkgutil
 import subprocess
 import sys
@@ -26,7 +27,7 @@ class ImportOrderTests(unittest.TestCase):
         for name in modules():
             with self.subTest(module=name):
                 run = subprocess.run([sys.executable, '-c', f'import {name}'], cwd=ROOT,
-                                     capture_output=True, text=True, env={'PYTHONPATH': str(ROOT)})
+                                     capture_output=True, text=True, env={**os.environ, 'PYTHONPATH': str(ROOT)})
                 self.assertEqual(run.returncode, 0, run.stderr[-400:])
 
 

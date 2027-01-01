@@ -20,6 +20,7 @@ class DataLoggerTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.now = 1_800_000_000.0
         self.log = DataLogger(os.path.join(self.tmp.name, 'Data logs'), clock=lambda: self.now)
+        self.addCleanup(self.log.stop)    # runs before tmp.cleanup: Windows cannot delete an open file
 
     def rows(self):
         with open(self.log.path, newline='') as handle:
@@ -63,8 +64,10 @@ class DataLoggerTests(unittest.TestCase):
 
 class StorageTests(unittest.TestCase):
     def test_folders_follow_the_requested_layout(self):
-        self.assertEqual(storage.folder('/base', storage.DATA_LOGS), '/base/Tuner Tool Info/Data logs')
-        self.assertEqual(storage.folder('/base', storage.DEBUG_LOGS), '/base/Tuner Tool Info/Debug logs')
+        self.assertEqual(storage.folder('/base', storage.DATA_LOGS),
+                         os.path.join('/base', 'Tuner Tool Info', 'Data logs'))
+        self.assertEqual(storage.folder('/base', storage.DEBUG_LOGS),
+                         os.path.join('/base', 'Tuner Tool Info', 'Debug logs'))
 
     def test_stamp_is_date_and_time(self):
         self.assertRegex(storage.stamp(), r'^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d$')
