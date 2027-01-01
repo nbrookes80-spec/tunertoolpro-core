@@ -156,6 +156,7 @@ class RateTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.now = 1_800_000_000.0
         self.log = DataLogger(self.tmp.name, clock=lambda: self.now)
+        self.addCleanup(self.log.stop)    # runs before tmp.cleanup: Windows cannot delete an open file
 
     def rows(self):
         with open(self.log.path, newline='') as handle:
